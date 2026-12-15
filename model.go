@@ -72,7 +72,14 @@ type Model struct {
 // score plus every tree's leaf value. NaN, or a feature index beyond
 // len(x), counts as missing.
 func (m *Model) PredictRaw(x []float64) float64 {
-	p := m.BaseScore
+	return m.PredictRawWithMargin(x, m.BaseScore)
+}
+
+// PredictRawWithMargin returns the raw prediction for x starting from
+// margin instead of m.BaseScore. Use this for models trained with
+// Params.BaseMargin (where m.BaseScore is 0).
+func (m *Model) PredictRawWithMargin(x []float64, margin float64) float64 {
+	p := margin
 	for i := range m.Trees {
 		p += m.Trees[i].eval(x)
 	}
@@ -86,11 +93,32 @@ func (m *Model) Predict(x []float64) float64 {
 	return m.Loss.Transform(m.PredictRaw(x))
 }
 
+// PredictWithMargin returns the prediction for x on the output scale
+// starting from margin instead of m.BaseScore.
+func (m *Model) PredictWithMargin(x []float64, margin float64) float64 {
+	return m.Loss.Transform(m.PredictRawWithMargin(x, margin))
+}
+
 // PredictBatch returns Predict for every row of X.
 func (m *Model) PredictBatch(X [][]float64) []float64 {
 	out := make([]float64, len(X))
 	for i, x := range X {
 		out[i] = m.Predict(x)
+	}
+	return out
+}
+
+// PredictBatchWithMargin returns PredictWithMargin for every row of X
+// using the corresponding entry in margins. If margins is nil,
+// m.BaseScore is used for every row.
+func (m *Model) PredictBatchWithMargin(X [][]float64, margins []float64) []float64 {
+	out := make([]float64, len(X))
+	for i, x := range X {
+		margin := m.BaseScore
+		if margins != nil {
+			margin = margins[i]
+		}
+		out[i] = m.PredictWithMargin(x, margin)
 	}
 	return out
 }

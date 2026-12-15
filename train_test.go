@@ -160,6 +160,13 @@ func TestParamsValidation(t *testing.T) {
 		"valid width":       {X, y, nil, func(p *Params) { p.Validation = &ValidationSet{X: [][]float64{{1}}, Y: []float64{1}} }},
 		"valid empty":       {X, y, nil, func(p *Params) { p.Validation = &ValidationSet{} }},
 		"valid label count": {X, y, nil, func(p *Params) { p.Validation = &ValidationSet{X: X, Y: y[:1]} }},
+		"valid margin len":  {X, y, nil, func(p *Params) { p.Validation = &ValidationSet{X: X, Y: y, BaseMargin: []float64{1}} }},
+		"valid margin NaN":  {X, y, nil, func(p *Params) { p.Validation = &ValidationSet{X: X, Y: y, BaseMargin: []float64{0, math.NaN(), 0}} }},
+		"alpha neg":         {X, y, nil, func(p *Params) { p.Alpha = -0.1 }},
+		"alpha NaN":         {X, y, nil, func(p *Params) { p.Alpha = math.NaN() }},
+		"parallel neg":      {X, y, nil, func(p *Params) { p.NumParallelTree = -1 }},
+		"margin len":        {X, y, nil, func(p *Params) { p.BaseMargin = []float64{1} }},
+		"margin Inf":        {X, y, nil, func(p *Params) { p.BaseMargin = []float64{0, math.Inf(1), 0} }},
 		"workers":           {X, y, nil, func(p *Params) { p.Workers = -2 }},
 	}
 	for name, c := range cases {
@@ -192,6 +199,138 @@ func TestDegenerate(t *testing.T) {
 		m = mustTrain(t, [][]float64{{1}, {1}, {1}}, []float64{1, 2, 3}, nil, p)
 		if v := m.Predict([]float64{1}); math.Abs(v-2) > 1e-6 {
 			t.Errorf("constant feature: %v", v)
+		}
+	})
+}
+
+func TestBaseMargin(t *testing.T) {
+	r := newRNG(101)
+	X := uniformX(r, 800, 2, -1, 1)
+	prior := make([]float64, len(X))
+	y := make([]float64, len(X))
+	for i, x := range X {
+		prior[i] = 10*x[1] + 5 // prior captures x1 + offset
+		y[i] = prior[i] + 3*x[0] + 0.05*r.NormFloat64()
+	}
+	Xv := uniformX(newRNG(102), 200, 2, -1, 1)
+	vp := make([]float64, len(Xv))
+	yv := make([]float64, len(Xv))
+	for i, x := range Xv {
+		vp[i] = 10*x[1] + 5
+		yv[i] = vp[i] + 3*x[0]
+	}
+
+	p := DefaultParams()
+	p.Rounds = 120
+	p.MaxDepth = 4
+	p.BaseMargin = prior
+	p.Monotone = []int{+1, 0}
+	p.Validation = &ValidationSet{X: Xv, Y: yv, BaseMargin: vp}
+	p.EarlyStoppingRounds = 15
+	m := mustTrain(t, X, y, nil, p)
+
+	if m.BaseScore != 0 {
+		t.Fatalf("BaseScore = %v, want 0 when BaseMargin is set", m.BaseScore)
+	}
+	preds := m.PredictBatchWithMargin(Xv, vp)
+	if e := rmse(preds, yv); e > 0.15 {
+		t.Errorf("PredictBatchWithMargin RMSE = %v, want <= 0.15", e)
+	}
+	// Pure residual prediction should track 3*x[0] regardless of x[1].
+	if got := m.PredictRaw([]float64{0.5, -0.9}); math.Abs(got-1.5) > 0.25 {
+		t.Errorf("residual PredictRaw([0.5, -0.9]) = %v, want near 1.5", got)
+	}
+	if got := m.PredictWithMargin([]float64{0.5, -0.9}, -4.0); math.Abs(got-(-2.5)) > 0.25 {
+		t.Errorf("PredictWithMargin = %v, want near -2.5", got)
+	}
+}
+
+func TestNumParallelTree(t *testing.T) {
+	r := newRNG(201)
+	f := func(x []float64) float64 { return 2*x[0] - x[1] + x[0]*x[1] }
+	X := uniformX(r, 800, 2, -1, 1)
+	y := label(X, func(x []float64) float64 { return f(x) + 0.2*r.NormFloat64() })
+	Xv := uniformX(newRNG(202), 300, 2, -1, 1)
+	yv := label(Xv, f)
+
+	// Boosted random forest with early stopping and monotonicity.
+	p := DefaultParams()
+	p.Rounds = 60
+	p.NumParallelTree = 4
+	p.Subsample = 0.75
+	p.ColSample = 0.8
+	p.MaxDepth = 4
+	p.Monotone = []int{+1, -1}
+	p.Seed = 77
+	p.Validation = &ValidationSet{X: Xv, Y: yv}
+	p.EarlyStoppingRounds = 10
+	m := mustTrain(t, X, y, nil, p)
+
+	wantTrees := (m.BestIteration + 1) * p.NumParallelTree
+	if len(m.Trees) != wantTrees {
+		t.Fatalf("len(Trees) = %d, want %d (BestIteration=%d, K=%d)", len(m.Trees), wantTrees, m.BestIteration, p.NumParallelTree)
+	}
+	checkMonotone(t, m, p.Monotone, -1, 1)
+	if e := rmse(m.PredictBatch(Xv), yv); e > 0.25 {
+		t.Errorf("boosted RF test RMSE = %v, want <= 0.25", e)
+	}
+
+	// Deterministic across repeated runs with same seed.
+	m2 := mustTrain(t, X, y, nil, p)
+	for i, x := range Xv[:20] {
+		if m.Predict(x) != m2.Predict(x) {
+			t.Fatalf("non-deterministic at row %d: %v vs %v", i, m.Predict(x), m2.Predict(x))
+		}
+	}
+
+	// Pure monotone Random Forest (Rounds=1, LearningRate=1, NumParallelTree=20).
+	rf := DefaultParams()
+	rf.Rounds = 1
+	rf.LearningRate = 1.0
+	rf.NumParallelTree = 20
+	rf.Subsample = 0.75
+	rf.MaxDepth = 5
+	rf.Monotone = []int{+1, -1}
+	rf.Seed = 88
+	mrf := mustTrain(t, X, y, nil, rf)
+	if len(mrf.Trees) != 20 {
+		t.Fatalf("pure RF len(Trees) = %d, want 20", len(mrf.Trees))
+	}
+	checkMonotone(t, mrf, rf.Monotone, -1, 1)
+	if e := rmse(mrf.PredictBatch(Xv), yv); e > 0.35 {
+		t.Errorf("pure monotone RF test RMSE = %v, want <= 0.35", e)
+	}
+}
+
+func TestAlphaL1Regularization(t *testing.T) {
+	methods(t, func(t *testing.T, method TreeMethod) {
+		r := newRNG(301)
+		X := uniformX(r, 400, 2, -1, 1)
+		y := label(X, func(x []float64) float64 { return 2*x[0] + 0.1*r.NormFloat64() })
+
+		// Extreme Alpha shrinks every leaf gradient to 0, leaving predictions at BaseScore.
+		pHigh := DefaultParams()
+		pHigh.Method = method
+		pHigh.Rounds = 20
+		pHigh.Alpha = 1e6
+		mHigh := mustTrain(t, X, y, nil, pHigh)
+		for _, x := range X[:10] {
+			if math.Abs(mHigh.Predict(x)-mHigh.BaseScore) > 1e-12 {
+				t.Fatalf("high Alpha leaf not shrunk to 0: pred=%v base=%v", mHigh.Predict(x), mHigh.BaseScore)
+			}
+		}
+
+		// Moderate Alpha with Monotone still learns accurately and stays monotone.
+		pMod := DefaultParams()
+		pMod.Method = method
+		pMod.Rounds = 60
+		pMod.Alpha = 2.0
+		pMod.Lambda = 1.0
+		pMod.Monotone = []int{+1, 0}
+		mMod := mustTrain(t, X, y, nil, pMod)
+		checkMonotone(t, mMod, pMod.Monotone, -1, 1)
+		if e := rmse(mMod.PredictBatch(X), y); e > 0.25 {
+			t.Errorf("Alpha=2.0 RMSE = %v, want <= 0.25", e)
 		}
 	})
 }

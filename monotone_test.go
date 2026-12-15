@@ -165,3 +165,61 @@ func TestMonotoneStillLearns(t *testing.T) {
 		t.Errorf("test RMSE %v", e)
 	}
 }
+
+// Quantile loss with monotone constraints must enforce monotonicity in
+// target residual units rather than clamping renewed leaves to
+// split-time probability bounds in [-1, 1].
+func TestQuantileMonotoneLargeScale(t *testing.T) {
+	methods(t, func(t *testing.T, method TreeMethod) {
+		r := newRNG(16)
+		f := func(x []float64) float64 { return 200*x[0] - 150*x[1] + 40*x[2] }
+		X := uniformX(r, 3000, 3, -1, 1)
+		y := label(X, func(x []float64) float64 {
+			// Heavy-tailed asymmetric noise to exercise quantile vs sign inversions.
+			u := r.NormFloat64()
+			return f(x) + 25*u + 10*u*u
+		})
+		Xt := uniformX(newRNG(17), 1500, 3, -1, 1)
+		yt := label(Xt, func(x []float64) float64 {
+			u := r.NormFloat64()
+			return f(x) + 25*u + 10*u*u
+		})
+		for _, alpha := range []float64{0.1, 0.5, 0.9} {
+			p := DefaultParams()
+			p.Method = method
+			p.Loss = Quantile{Alpha: alpha}
+			p.Monotone = []int{+1, -1, 0}
+			p.Rounds = 150
+			p.MaxDepth = 3
+			p.MinChildWeight = 20
+			p.LearningRate = 0.1
+			p.Subsample = 0.8
+			p.Seed = 16
+			p.Lambda = 1
+			m := mustTrain(t, X, y, nil, p)
+			checkMonotone(t, m, p.Monotone, -1, 1)
+
+			preds := m.PredictBatch(Xt)
+			below := 0
+			lo, hi := math.Inf(1), math.Inf(-1)
+			for i, pred := range preds {
+				if yt[i] <= pred {
+					below++
+				}
+				if pred < lo {
+					lo = pred
+				}
+				if pred > hi {
+					hi = pred
+				}
+			}
+			cov := float64(below) / float64(len(yt))
+			if math.Abs(cov-alpha) > 0.06 {
+				t.Errorf("alpha=%v: coverage=%v (want near %v)", alpha, cov, alpha)
+			}
+			if hi-lo < 400 {
+				t.Errorf("alpha=%v: prediction span %v too compressed (lo=%v hi=%v)", alpha, hi-lo, lo, hi)
+			}
+		}
+	})
+}

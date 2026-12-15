@@ -31,6 +31,9 @@ type ValidationSet struct {
 	X [][]float64
 	Y []float64
 	W []float64 // nil means unit weights
+	// BaseMargin, if set, supplies per-row initial raw prediction
+	// offsets for the validation set (length len(X), finite).
+	BaseMargin []float64
 }
 
 // Params configures Train. Fields marked "0 means default" take the
@@ -50,6 +53,9 @@ type Params struct {
 	MaxDepth int
 	// Lambda is the L2 penalty on leaf values: leaves are -G/(H+λ).
 	Lambda float64
+	// Alpha is the L1 penalty on leaf values (soft-thresholding G toward
+	// zero so small-gradient leaves shrink to exact 0).
+	Alpha float64
 	// MinChildWeight is the least hessian sum a child may hold. For
 	// squared error with unit weights it is a row count.
 	MinChildWeight float64
@@ -64,6 +70,17 @@ type Params struct {
 	Subsample float64
 	// ColSample is the share of features drawn for each tree. 0 means 1.
 	ColSample float64
+	// NumParallelTree is the number of trees grown in parallel per
+	// boosting round (0 or 1 means standard boosting). Setting
+	// NumParallelTree > 1 with Subsample < 1 or ColSample < 1 grows a
+	// bagged forest at each round whose trees are averaged before
+	// updating residuals.
+	NumParallelTree int
+	// BaseMargin, if set, supplies a per-row initial raw prediction
+	// offset instead of a constant BaseScore (length n, finite). When
+	// set, Model.BaseScore is 0 and callers pass row margins at
+	// inference time via Model.PredictWithMargin / PredictRawWithMargin.
+	BaseMargin []float64
 	// Seed drives row and column sampling. Training is deterministic
 	// for a given Seed, whatever Workers is.
 	Seed uint64
@@ -130,6 +147,9 @@ func (p Params) resolve(n, nf int) (Params, error) {
 	if !(p.Lambda >= 0) || !finite(p.Lambda) {
 		return bad("Lambda", p.Lambda)
 	}
+	if !(p.Alpha >= 0) || !finite(p.Alpha) {
+		return bad("Alpha", p.Alpha)
+	}
 	if !(p.MinChildWeight >= 0) || !finite(p.MinChildWeight) {
 		return bad("MinChildWeight", p.MinChildWeight)
 	}
@@ -158,6 +178,22 @@ func (p Params) resolve(n, nf int) (Params, error) {
 	}
 	if !(p.ColSample > 0 && p.ColSample <= 1) {
 		return bad("ColSample", p.ColSample)
+	}
+	switch {
+	case p.NumParallelTree == 0:
+		p.NumParallelTree = 1
+	case p.NumParallelTree < 0:
+		return bad("NumParallelTree", p.NumParallelTree)
+	}
+	if p.BaseMargin != nil {
+		if len(p.BaseMargin) != n {
+			return p, fmt.Errorf("xgoboost: BaseMargin has %d entries for %d rows", len(p.BaseMargin), n)
+		}
+		for i, v := range p.BaseMargin {
+			if !finite(v) {
+				return p, fmt.Errorf("xgoboost: BaseMargin[%d] is %v", i, v)
+			}
+		}
 	}
 	if p.MaxBins == 0 {
 		p.MaxBins = 256

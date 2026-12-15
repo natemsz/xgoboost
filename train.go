@@ -42,9 +42,8 @@ type split struct {
 }
 
 type leafRec struct {
-	id     int
-	rows   []int
-	lo, hi float64
+	id   int
+	rows []int
 }
 
 type trainer struct {
@@ -84,8 +83,10 @@ type trainer struct {
 	// Per round.
 	g, h     []float64
 	raw      []float64
+	delta    []float64 // round accumulator when NumParallelTree > 1
 	feats    []int
 	nodes    []Node
+	nodeRows [][]int // per-node row slices when LeafRenewer is active
 	leaves   []leafRec
 	scratch  []int
 	goLeft   []bool
@@ -134,6 +135,16 @@ func newTrainer(X [][]float64, y, w []float64, p Params) (*trainer, error) {
 		if v, ok := p.Loss.(LossValidator); ok {
 			if err := v.Validate(vs.Y); err != nil {
 				return nil, fmt.Errorf("validation set: %w", err)
+			}
+		}
+		if vs.BaseMargin != nil {
+			if len(vs.BaseMargin) != len(vs.X) {
+				return nil, fmt.Errorf("xgoboost: validation BaseMargin has %d entries for %d rows", len(vs.BaseMargin), len(vs.X))
+			}
+			for i, v := range vs.BaseMargin {
+				if math.IsNaN(v) || math.IsInf(v, 0) {
+					return nil, fmt.Errorf("xgoboost: validation BaseMargin[%d] is %v", i, v)
+				}
 			}
 		}
 		t.valid = vs
@@ -191,6 +202,9 @@ func newTrainer(X [][]float64, y, w []float64, p Params) (*trainer, error) {
 	t.g = make([]float64, n)
 	t.h = make([]float64, n)
 	t.raw = make([]float64, n)
+	if p.NumParallelTree > 1 {
+		t.delta = make([]float64, n)
+	}
 	t.scratch = make([]int, n)
 	return t, nil
 }
@@ -239,22 +253,34 @@ func (t *trainer) column(j int) []float64 {
 
 func (t *trainer) run() *Model {
 	p := t.p
+	baseScore := 0.0
+	if p.BaseMargin == nil {
+		baseScore = p.Loss.InitScore(t.y, t.w)
+	}
 	m := &Model{
 		NumFeatures:   t.nf,
-		BaseScore:     p.Loss.InitScore(t.y, t.w),
+		BaseScore:     baseScore,
 		LearningRate:  p.LearningRate,
 		Loss:          p.Loss,
 		Monotone:      p.Monotone,
 		BestIteration: -1,
 	}
-	for i := range t.raw {
-		t.raw[i] = m.BaseScore
+	if p.BaseMargin != nil {
+		copy(t.raw, p.BaseMargin)
+	} else {
+		for i := range t.raw {
+			t.raw[i] = m.BaseScore
+		}
 	}
 	var vraw, vw []float64
 	if t.valid != nil {
 		vraw = make([]float64, len(t.valid.X))
-		for i := range vraw {
-			vraw[i] = m.BaseScore
+		if t.valid.BaseMargin != nil {
+			copy(vraw, t.valid.BaseMargin)
+		} else {
+			for i := range vraw {
+				vraw[i] = m.BaseScore
+			}
 		}
 		vw = t.valid.W
 		if vw == nil {
@@ -265,32 +291,50 @@ func (t *trainer) run() *Model {
 		}
 	}
 	rng := rand.New(rand.NewPCG(p.Seed, 0x9e3779b97f4a7c15))
+	kPar := p.NumParallelTree
+	leafScale := p.LearningRate / float64(kPar)
+	dst := t.raw
+	if kPar > 1 {
+		dst = t.delta
+	}
 
 	for round := 0; round < p.Rounds; round++ {
 		for i := range t.g {
 			g, h := p.Loss.GradHess(t.y[i], t.raw[i])
 			t.g[i], t.h[i] = t.w[i]*g, t.w[i]*h
 		}
-		rows := t.sampleRows(rng)
-		t.feats = t.sampleFeats(rng)
-		tree := t.buildTree(rows) // also updates raw for the sampled rows
-		m.Trees = append(m.Trees, tree)
-		if len(rows) < t.n {
-			for _, r := range rows {
-				t.inSample[r] = true
-			}
-			for i, x := range t.X {
-				if !t.inSample[i] {
-					t.raw[i] += tree.eval(x)
+		if kPar > 1 {
+			clear(t.delta)
+		}
+		for k := 0; k < kPar; k++ {
+			rows := t.sampleRows(rng)
+			t.feats = t.sampleFeats(rng)
+			tree := t.buildTree(rows, leafScale, dst)
+			m.Trees = append(m.Trees, tree)
+			if len(rows) < t.n {
+				for _, r := range rows {
+					t.inSample[r] = true
 				}
-				t.inSample[i] = false
+				for i, x := range t.X {
+					if !t.inSample[i] {
+						dst[i] += tree.eval(x)
+					}
+					t.inSample[i] = false
+				}
+			}
+			if t.valid != nil {
+				for i, x := range t.valid.X {
+					vraw[i] += tree.eval(x)
+				}
+			}
+		}
+		if kPar > 1 {
+			for i := range t.raw {
+				t.raw[i] += t.delta[i]
 			}
 		}
 		if t.valid == nil {
 			continue
-		}
-		for i, x := range t.valid.X {
-			vraw[i] += tree.eval(x)
 		}
 		s := p.Loss.Metric(t.valid.Y, vraw, vw)
 		if m.BestIteration < 0 || s < m.BestScore {
@@ -300,7 +344,7 @@ func (t *trainer) run() *Model {
 		}
 	}
 	if p.EarlyStoppingRounds > 0 && m.BestIteration >= 0 {
-		m.Trees = m.Trees[:m.BestIteration+1]
+		m.Trees = m.Trees[:(m.BestIteration+1)*kPar]
 	}
 	return m
 }
@@ -335,8 +379,12 @@ func (t *trainer) sampleFeats(rng *rand.Rand) []int {
 	return f
 }
 
-func (t *trainer) buildTree(rows []int) Tree {
-	t.nodes = make([]Node, 0, 2*min(len(rows), 1<<min(t.p.MaxDepth, 16)))
+func (t *trainer) buildTree(rows []int, leafScale float64, dst []float64) Tree {
+	capNodes := 2 * min(len(rows), 1<<min(t.p.MaxDepth, 16))
+	t.nodes = make([]Node, 0, capNodes)
+	if t.renew != nil {
+		t.nodeRows = t.nodeRows[:0]
+	}
 	t.leaves = t.leaves[:0]
 	G, H := 0.0, 0.0
 	for _, r := range rows {
@@ -374,32 +422,102 @@ func (t *trainer) buildTree(rows []int) Tree {
 		t.putHist(hist)
 	}
 	if t.renew != nil {
-		for _, lf := range t.leaves {
-			res := make([]float64, len(lf.rows))
-			ws := make([]float64, len(lf.rows))
-			for k, r := range lf.rows {
-				res[k] = t.y[r] - t.raw[r]
-				ws[k] = t.w[r]
-			}
-			v := t.renew.RenewLeaf(res, ws)
-			if !math.IsNaN(v) && !math.IsInf(v, 0) {
-				t.nodes[lf.id].Value = clamp(v, lf.lo, lf.hi)
-			}
-		}
+		t.renewSubtree(0, math.Inf(-1), math.Inf(1))
 	}
 	for i := range t.nodes {
 		if t.nodes[i].Leaf {
-			t.nodes[i].Value *= t.p.LearningRate
+			t.nodes[i].Value *= leafScale
 		}
 	}
 	// The grower knows each sampled row's leaf: no need to evaluate.
 	for _, lf := range t.leaves {
 		v := t.nodes[lf.id].Value
 		for _, r := range lf.rows {
-			t.raw[r] += v
+			dst[r] += v
 		}
 	}
 	return Tree{Nodes: t.nodes}
+}
+
+// renewNode evaluates LeafRenewer on the residuals y - raw of rows.
+func (t *trainer) renewNode(rows []int) (float64, bool) {
+	if len(rows) == 0 {
+		return 0, false
+	}
+	res := make([]float64, len(rows))
+	ws := make([]float64, len(rows))
+	for k, r := range rows {
+		res[k] = t.y[r] - t.raw[r]
+		ws[k] = t.w[r]
+	}
+	v := t.renew.RenewLeaf(res, ws)
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, false
+	}
+	return v, true
+}
+
+// renewSubtree renews leaf values top-down in target residual units so
+// monotone constraints hold globally across subtrees without clamping
+// target-scale residuals to split-time probability bounds.
+func (t *trainer) renewSubtree(id int, lo, hi float64) {
+	nd := &t.nodes[id]
+	if nd.Leaf {
+		if v, ok := t.renewNode(t.nodeRows[id]); ok {
+			nd.Value = clamp(v, lo, hi)
+		} else {
+			nd.Value = clamp(0, lo, hi)
+		}
+		return
+	}
+	c := t.mono[nd.Feature]
+	if c == 0 {
+		t.renewSubtree(nd.Left, lo, hi)
+		t.renewSubtree(nd.Right, lo, hi)
+		return
+	}
+	ql, okL := t.renewNode(t.nodeRows[nd.Left])
+	qr, okR := t.renewNode(t.nodeRows[nd.Right])
+	if !okL || !okR {
+		qp, okP := t.renewNode(t.nodeRows[id])
+		mid := clamp(0, lo, hi)
+		if okP {
+			mid = clamp(qp, lo, hi)
+		}
+		if c > 0 {
+			t.renewSubtree(nd.Left, lo, mid)
+			t.renewSubtree(nd.Right, mid, hi)
+		} else {
+			t.renewSubtree(nd.Left, mid, hi)
+			t.renewSubtree(nd.Right, lo, mid)
+		}
+		return
+	}
+	ql = clamp(ql, lo, hi)
+	qr = clamp(qr, lo, hi)
+	if c > 0 {
+		var mid float64
+		if ql <= qr {
+			mid = 0.5 * (ql + qr)
+		} else if qp, okP := t.renewNode(t.nodeRows[id]); okP {
+			mid = clamp(qp, lo, hi)
+		} else {
+			mid = 0.5 * (ql + qr)
+		}
+		t.renewSubtree(nd.Left, lo, mid)
+		t.renewSubtree(nd.Right, mid, hi)
+		return
+	}
+	var mid float64
+	if ql >= qr {
+		mid = 0.5 * (ql + qr)
+	} else if qp, okP := t.renewNode(t.nodeRows[id]); okP {
+		mid = clamp(qp, lo, hi)
+	} else {
+		mid = 0.5 * (ql + qr)
+	}
+	t.renewSubtree(nd.Left, mid, hi)
+	t.renewSubtree(nd.Right, lo, mid)
 }
 
 // grow grows the subtree over rows (whose gradient and hessian sums
@@ -410,16 +528,19 @@ func (t *trainer) buildTree(rows []int) Tree {
 func (t *trainer) grow(rows []int, start int, hist []bucket, G, H float64, depth int, lo, hi float64) int {
 	p := t.p
 	id := len(t.nodes)
-	v := clamp(newton(G, H, p.Lambda), lo, hi)
+	v := clamp(newton(G, H, p.Lambda, p.Alpha), lo, hi)
 	t.nodes = append(t.nodes, Node{Leaf: true, Value: v, Cover: H})
+	if t.renew != nil {
+		t.nodeRows = append(t.nodeRows, rows)
+	}
 	leaf := func() int {
-		t.leaves = append(t.leaves, leafRec{id: id, rows: rows, lo: lo, hi: hi})
+		t.leaves = append(t.leaves, leafRec{id: id, rows: rows})
 		return id
 	}
 	if depth >= p.MaxDepth || len(rows) < 2 || H < 2*p.MinChildWeight {
 		return leaf()
 	}
-	s := t.bestSplit(rows, start, hist, G, H, score(G, H, v, p.Lambda), lo, hi)
+	s := t.bestSplit(rows, start, hist, G, H, score(G, H, v, p.Lambda, p.Alpha), lo, hi)
 	if s.feature < 0 {
 		return leaf()
 	}
@@ -566,7 +687,7 @@ func (t *trainer) partition(s []int, left func(r int) bool) int {
 // follow the child with more cover.
 func (t *trainer) scan(j int, bk []bucket, miss bucket, thr []float64, n int, G, H, parentScore, lo, hi float64) split {
 	best := split{feature: -1, gain: math.Inf(-1)}
-	lam, mcw, c := t.p.Lambda, t.p.MinChildWeight, t.mono[j]
+	lam, alp, mcw, c := t.p.Lambda, t.p.Alpha, t.p.MinChildWeight, t.mono[j]
 	var gl, hl float64
 	nl := 0
 	for k := 0; k+1 < len(bk); k++ {
@@ -592,12 +713,12 @@ func (t *trainer) scan(j int, bk []bucket, miss bucket, thr []float64, n int, G,
 			if HL < mcw || HR < mcw {
 				continue
 			}
-			vl := clamp(newton(GL, HL, lam), lo, hi)
-			vr := clamp(newton(GR, HR, lam), lo, hi)
+			vl := clamp(newton(GL, HL, lam, alp), lo, hi)
+			vr := clamp(newton(GR, HR, lam, alp), lo, hi)
 			if (c > 0 && vl > vr) || (c < 0 && vl < vr) {
 				continue
 			}
-			gain := 0.5 * (score(GL, HL, vl, lam) + score(GR, HR, vr, lam) - parentScore)
+			gain := 0.5 * (score(GL, HL, vl, lam, alp) + score(GR, HR, vr, lam, alp) - parentScore)
 			if gain > best.gain {
 				dl := missLeft
 				if miss.n == 0 {
@@ -685,19 +806,29 @@ func (t *trainer) parallel(n, work int, fn func(k int)) {
 	wg.Wait()
 }
 
-// newton is the leaf value minimising the second-order objective.
-func newton(G, H, lambda float64) float64 {
+// newton is the leaf value minimising G*v + 0.5*(H+lambda)*v^2 + alpha*|v|.
+func newton(G, H, lambda, alpha float64) float64 {
 	if H+lambda <= 0 {
 		return 0
+	}
+	if alpha > 0 {
+		switch {
+		case G > alpha:
+			G -= alpha
+		case G < -alpha:
+			G += alpha
+		default:
+			return 0
+		}
 	}
 	return -G / (H + lambda)
 }
 
 // score is twice the objective reduction a leaf of value v achieves
-// over value 0: -(2Gv + (H+λ)v²). At the unconstrained optimum it is
-// G²/(H+λ); for a clamped v it is the reduction actually achieved.
-func score(G, H, v, lambda float64) float64 {
-	return -(2*G*v + (H+lambda)*v*v)
+// over value 0: -(2Gv + (H+lambda)v^2 + 2*alpha*|v|). For a clamped v
+// it is the reduction actually achieved.
+func score(G, H, v, lambda, alpha float64) float64 {
+	return -(2*G*v + (H+lambda)*v*v + 2*alpha*math.Abs(v))
 }
 
 // clamp bounds v to [lo, hi]. Plain comparisons: v is never NaN here,

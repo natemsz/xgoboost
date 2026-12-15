@@ -33,9 +33,10 @@ type Loss interface {
 
 // LeafRenewer is implemented by losses whose Newton step is a poor
 // leaf value (the quantile loss has zero curvature). After a tree is
-// grown, each leaf's value is replaced by RenewLeaf over the residuals
-// y - raw of the training rows in it, then clamped to the leaf's
-// monotone envelope, so constraints still hold.
+// grown, leaf values are renewed top-down using RenewLeaf over each
+// node's training residuals y - raw, recomputing monotone split
+// envelopes in target residual units so constraints hold without
+// compressing predictions to split-time probability bounds.
 type LeafRenewer interface {
 	RenewLeaf(residual, w []float64) float64
 }

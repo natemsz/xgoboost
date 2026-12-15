@@ -11,8 +11,9 @@ Gradient-boosted decision trees with **monotone constraints**, in pure Go.
   histograms, histogram subtraction) plus an exact greedy mode for small
   data.
 - Missing values (`NaN`) with a learned default direction at every split.
-- L2 λ, min child weight, min split gain, depth, learning rate, row and
-  column subsampling, early stopping on a validation set.
+- L2 λ and L1 α leaf penalties, min child weight, min split gain, depth,
+  learning rate, row and column subsampling, parallel trees per round,
+  per-row base margins, and early stopping on a validation set.
 - Deterministic for a given seed, whatever the number of workers.
 - JSON model serialisation that round-trips bit-for-bit.
 - Standard library only. Go 1.22+.
@@ -88,11 +89,14 @@ robust regression uses `xgoboost.Huber{Delta: 1}`.
 | `LearningRate` | 0.1 | shrinkage applied to every tree |
 | `MaxDepth` | 6 | maximum tree depth |
 | `Lambda` | 1 * | L2 penalty on leaf values |
+| `Alpha` | 0 | L1 penalty on leaf values (soft-thresholds small gradients to 0) |
 | `MinChildWeight` | 1 * | least hessian sum per child |
 | `MinSplitGain` | 0 | least loss reduction per split (XGBoost's γ) |
 | `Monotone` | nil | per-feature `+1` / `-1` / `0` |
 | `Subsample` | 1 | share of rows per tree, without replacement |
 | `ColSample` | 1 | share of features per tree |
+| `NumParallelTree` | 1 | parallel trees grown and averaged per boosting round |
+| `BaseMargin` | nil | per-row initial raw prediction offset (predict with `PredictWithMargin`) |
 | `Seed` | 0 | sampling seed |
 | `Method` | `Auto` | `Exact` up to 2000 rows, else `Hist` |
 | `MaxBins` | 256 | histogram bins per feature (2–65535) |
